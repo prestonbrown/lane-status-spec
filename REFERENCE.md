@@ -1428,7 +1428,10 @@ a line in §1.7, before a lanetag-klipper release ships them.
 | `slot_write` | bool | The readers in the slots can write: `write` takes `slot`. False on a shared reader. Where `slot_reader` is true and this is false or absent, writing is refused and a screen offers none | Proposed, lanetag 1.0 |
 | `remote`, `qr_scanning`, `qr_error`, `pressure_advance`, `backup_lanes` | | Network scans, camera QR scan, pressure-advance recording, AFC backup lanes. Not part of the screen contract | [V] |
 | `pa_override` | bool | lanetag-klipper sets pressure advance for the loaded spool: its override setting is on and it wraps `SET_PRESSURE_ADVANCE`. False on a printer without that command or without head-spool tracking. A screen that would set pressure advance on spool activation does not while this is true | Proposed, lanetag 1.0 |
-| `registry_revision` | int | Changes whenever a registry record changes (§1.5) | Proposed, lanetag 1.1 |
+| `registry` | string | `active`; `spoolman` (Spoolman is configured: read-only, can export); `other_owner` (another program owns it); `unavailable` (not read yet, or an unknown `format`); `off` | Proposed, lanetag 1.1 |
+| `registry_revision` | int or null | `meta.revision` (SPEC.md §6.2): changes whenever a record or `lanes` changes. Null until the registry is read | Proposed, lanetag 1.1 |
+| `registry_export` | object or null | `state` (`running`, `done`, `failed`), `done`, `total`, `message`. Null before the first export | Proposed, lanetag 1.1 |
+| `last.spool_ref` | object or null | `{tracker, id}` (SPEC.md §6) of the spool the tag is linked to. `last.spool_id` stays Spoolman's and is null for a local spool | Proposed, lanetag 1.1 |
 | `scale` | object or null | The scale on a LaneTag Bridge: `source` (`hx711`, `bluetooth`), `state`, `device`, `grams` (int or null), `settled` (bool), `held` (bool: a `scale` call's `hold` is live, so no weight goes to the tracker on its own). Optional: `needs_zero` and `calibrated: false` (run tare, then calibrate), `error`, `sent` (the last weight sent: `grams`, `ok`, `message`, `spool_id`, `time`). Null without a scale | Proposed, lanetag 1.1 |
 | `contract` | string | §1.1 | Proposed, lanetag 1.0 |
 
@@ -1452,7 +1455,7 @@ objects. Every v0.13.1 endpoint also answers under `ff_nfc/`.
 | `assign` | `{"slot": n}` | lanetag-klipper assigns the pending scan to slot n | [V] |
 | `cancel` | `{}` | Closes the prompt | [V] |
 | `screen` | `{"client", "lease"}` | §1.4 | [V] |
-| `consumed` | `{"lane", "spool"}` and optional `uid`; `spool` a SPEC.md §6 ref, a plain Spoolman id, or null | The client applied the pending scan to `lane` itself. lanetag-klipper closes the scan, binds the tag's UID to `spool` in that spool's tracker, and writes no `lane_data`. Replies `{"uid", "spool", "bind"}`; `bind` is false when there is nothing to bind (a QR label, no spool, no Spoolman, or `bind_card_uid` off). Fails when no scan is pending, when `uid` is given and is not the pending tag's, and for a tracker other than `spoolman` until the registry (§1.5) | Proposed, lanetag 1.0 |
+| `consumed` | `{"lane", "spool"}` and optional `uid`; `spool` a SPEC.md §6 ref, a plain Spoolman id, or null | The client applied the pending scan to `lane` itself. lanetag-klipper closes the scan, binds the tag's UID to `spool` in that spool's tracker, and writes no `lane_data`. Replies `{"uid", "spool", "bind"}`; `bind` is false when there is nothing to bind (a QR label, no spool, no Spoolman, or `bind_card_uid` off). Fails when no scan is pending, when `uid` is given and is not the pending tag's, and for a tracker other than `spoolman` or, from 1.1, `local` (§1.5) | Proposed, lanetag 1.0 |
 | `rescan` | `{}`, optional `slot` | As `NFC_RESCAN`; `slot` picks one of the per-slot readers (Snapmaker U1) | Proposed, lanetag 1.0 |
 | `prompt` | `{}` | As `NFC_PROMPT`: offer the last scan again | Proposed, lanetag 1.0 |
 | `create_spool` | `{}` | As `NFC_CREATE_SPOOL` | Proposed, lanetag 1.0 |
@@ -1498,21 +1501,52 @@ Proposed, lanetag 1.0:
   lanetag-klipper writes no `lane_data`: that screen commits lane edits itself and is the lane
   writer. Under any other lease `lane_data: auto` behaves as in v0.13.1.
 
-### 1.5 Registry storage
+### 1.5 Local spool registry
 
-Proposed, lanetag 1.1. lanetag-klipper's local spools (tracker name `lanetag`), for printers
-without Spoolman. Written from the Klipper side, no Moonraker component.
+Proposed, lanetag 1.1. lanetag-klipper owns the printer's local spool registry (SPEC.md §6.2) as
+owner `lanetag-klipper`, written from the Klipper side, with no Moonraker component.
 
-- Moonraker database namespace `lanetag_spools` (name the author's call).
-- Key `spool_<id>`: one SPEC.md §6.1 local spool record. No `.` in keys: Moonraker reads a
-  dotted key as a nested path.
-- Key `meta`: `{"next_id": int, "revision": int}`. `revision` is the value `registry_revision`
-  publishes; ids are never reused.
-- lanetag-klipper is the only writer (SPEC.md §6.1). Clients read the namespace and change it
-  through endpoints: `spools` (compact list), `spool` (one record), `spool_set` (create or
-  edit), `spool_archive`, `export_spoolman` (SPEC.md §6.1 export).
-- With Spoolman configured, the registry is not used, and Moonraker's `[spoolman]` remains the
-  only thing that deducts filament.
+Replies name a spool by `spool_ref`, a SPEC.md §6 ref. The 1.0 `spool` values in replies stay
+Spoolman ids and are null for a local spool.
+
+**1.0 endpoints, while `registry` is `active`**
+
+| Endpoint | Change |
+|---|---|
+| `create_spool` | Makes a local spool from the scan (SPEC.md §6.2) and links the tag. Optional `uid`, as in `consumed`: the call fails when another tag is waiting by then, so a client never gets a spool made from a tag it did not show. Replies `spool_ref` too. Fails, as with Spoolman, when the tag already has a spool |
+| `assign` | Replies `spool_ref` too, null when the tag has no spool. With one, sets the spool's lane in `lanes` and its `last_lane`. Makes no spool by itself |
+| `consumed` | Takes a `local` ref in `spool`: links the tag to it and sets its lane, as `assign` does. Null still means no spool, and takes any spool out of that lane. Replies `spool_ref` too |
+
+A screen that remembers spools without asking calls `create_spool` with `uid` before `assign` or
+`consumed` when `choices.create_spool` is true.
+
+**New endpoints.** `id` is a record's `id`. All but `spools` and `spool` fail, changing nothing,
+unless `registry` is `active`; `export_spoolman` needs `spoolman` instead.
+
+| Endpoint | Body | Effect |
+|---|---|---|
+| `spools` | `{}`, optional `since` (a `revision`), `archived` (bool, default false) | Replies `{"revision", "full", "spools", "removed", "lanes"}`. `spools` are whole records. With `since`, only those changed after it, and `removed` lists the ids gone since: deleted, pruned or, without `archived`, archived. `full` is true when `spools` is the whole list, because `since` was absent or too old to answer; the client then drops what it held |
+| `spool` | `{"id"}` | Replies `{"spool": <record>}` |
+| `spool_set` | `{"set": {...}}`, optional `id` | Edits the record, or creates one without `id`. Replies `{"spool": <record>, "spool_ref", "revision"}`. Rules below |
+| `spool_lane` | `{"lane", "id"}`, `id` null for none | The lane holds that spool now. Sets `lanes` and `last_lane` |
+| `spool_archive` | `{"id", "archived": bool}` | Archiving also takes the spool out of `lanes` |
+| `spool_delete` | `{"id"}` | Removes the record and its `lanes` entry. Fails while the spool feeds |
+| `export_spoolman` | `{}`, optional `ids` | Starts the SPEC.md §6.1 export of every record that is not exported, or of `ids`. Progress in `registry_export` |
+
+A weight from the `scale` endpoint or the scale itself follows SPEC.md §6.2 "Correcting the
+weight", as `gross_weight` does. Its replies name a local spool with tracker `local`.
+
+`spool_set`:
+- `set` holds only the fields to change, nested as in the record. `filament` and
+  `filament.vendor` merge key by key; `tags` is replaced whole; null clears a field that may be
+  null. Two clients that edit different fields both win, and deduction never makes an edit fail.
+- `id`, `registered`, `first_used`, `last_used`, `last_lane`, `archived`, `exported` and
+  `updated` cannot be set.
+- `remaining_weight` and `gross_weight` are accepted beside the record's fields and follow
+  SPEC.md §6.2 "Correcting the weight". At most one of them and `used_weight` in one call; they
+  apply after the other fields.
+- One field that is unknown, of the wrong type or outside SPEC.md §6.2's limits refuses the
+  whole call.
 
 ### 1.6 Test vectors
 
@@ -1529,6 +1563,10 @@ and `slot` with and without readers in the slots. Each file holds:
 | `calls` | Requests a client makes (`method`, `params`) and lanetag-klipper's `result` or `error`. A `result` lists the keys the reply must hold; the reply may hold others. `"error": true` means the call must fail and change nothing. A step `{"advance": <s>}` instead of a request moves the replayer's clock forward s seconds (no real wait); its optional `status` lists keys the status must hold right after. A lease of s seconds taken at time t is live before t + s and gone at t + s |
 | `after` | Keys the status must hold once the calls are answered |
 | `lane_data_written` | Whether lanetag-klipper writes `lane_data` in the case |
+| `registry_before`, `registry_after` | Registry cases only (`registry-*`): the `local_spools` keys stored before the calls, and those that must hold after. A record in `registry_after` lists only the fields it must hold, and a key with the value null must be absent |
+| `scan` | Registry cases only: the pending scan, as `last` would show it |
+
+A replayer skips a case whose minor is above the contract it implements.
 
 lanetag-klipper's tests replay each file against the module; a consumer's parser tests read the
 same files.
@@ -1538,4 +1576,4 @@ same files.
 | Contract | Change |
 |---|---|
 | 1.0 | Proposed: `contract` (also in `lane_tags lanetag_klipper`), `choices.slots[].lane`, `info.slots[].lane`, `pa_override`; endpoints `consumed`, `rescan`, `prompt`, `create_spool`, `write` (with `force` and `slot`), `write_cancel`; `slot_write`, `write.force`, `write.slot`; per-client leases |
-| 1.1 | Proposed: `registry_revision`; registry storage and its endpoints; `scale` in the status and the `scale` endpoint; the `ports` endpoint |
+| 1.1 | Proposed: the local spool registry (§1.5): `registry`, `registry_revision`, `registry_export`, `last.spool_ref`, `spool_ref` in replies; `local` refs in `consumed`; endpoints `spools`, `spool`, `spool_set`, `spool_lane`, `spool_archive`, `spool_delete`, `export_spoolman`; `scale` in the status and the `scale` endpoint; the `ports` endpoint |

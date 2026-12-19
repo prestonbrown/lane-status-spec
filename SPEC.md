@@ -296,17 +296,18 @@ Part C.
 
 #### 6.1 Local spool records
 
-A tracker other than Spoolman that keeps its spools on the printer (a local tracker, such as
-`lanetag`) serves each spool as a local spool record, so a consumer shows both kinds of spool with one
-view. It takes the field names, units and nesting of Spoolman's spool object
+A printer without Spoolman keeps its spools in one local spool registry (section 6.2), whose
+tracker name is `local` whichever program owns it. The registry holds each spool as a local
+spool record, so a consumer shows local and Spoolman spools with one view. The record takes the
+field names, units and nesting of Spoolman's spool object
 (`GET /api/v1/spool/{id}`, Spoolman 0.27), with three differences: `id` is a string,
-`filament.orca_filament_id` is a plain field instead of a JSON-encoded extra, and `last_lane`
-and `updated` are added. The tracker is the only writer. Consumers change a record
-through the tracker's own interface, never by writing its storage.
+`filament.orca_filament_id` is a plain field instead of a JSON-encoded extra, and `last_lane`,
+`exported` and `updated` are added. The registry's owner is the only writer. Consumers change a
+record through the owner's own interface, never by writing its storage.
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
-| `id` | string | yes | The `id` a lane's `spool` ref carries with this tracker's name |
+| `id` | string | yes | The `id` a lane's `spool` ref carries with tracker `local`: digits, never reused |
 | `registered` | string, ISO 8601 UTC | yes | When the spool was added |
 | `first_used`, `last_used` | string or null | no | ISO 8601 UTC |
 | `initial_weight` | number or null, g | no | Net filament on the spool when added |
@@ -316,6 +317,7 @@ through the tracker's own interface, never by writing its storage.
 | `archived` | bool | yes | |
 | `tags` | list | yes, may be empty | `{uid, format}` per physical tag: `uid` uppercase hex without separators, `format` as in a lane record's `tag` |
 | `last_lane` | string or null | no | Name of the lane that last held the spool. History only; the lane records say what is loaded now |
+| `exported` | `{tracker, id}` or null | no | The spool this record became in another tracker (Export to Spoolman, below) |
 | `updated` | string, ISO 8601 UTC | yes | Last change to the record |
 | `filament.name`, `filament.material` | string or null | no | |
 | `filament.density` | number, g/cm³ | yes | |
@@ -333,12 +335,17 @@ through the tracker's own interface, never by writing its storage.
 
 Remaining filament is `initial_weight - used_weight`, or `filament.weight - used_weight` when
 `initial_weight` is null, never below 0, and unknown when both are null; this is Spoolman's
-rule. The record does not store it, so it cannot disagree with `used_weight`. Anything else a
-tracker keeps in a record is vendor-prefixed (section 7).
+rule. The record does not store it, so it cannot disagree with `used_weight`. Anything else an
+owner keeps in a record is vendor-prefixed (section 7).
 
-**Export to Spoolman.** A tracker that moves its spools into Spoolman maps each record as below,
-then rewrites every lane record whose `spool` names the exported spool to
-`{"tracker": "spoolman", "id": "<new id>"}` with `spool_id` set, and stops serving the record.
+**Export to Spoolman.** The owner maps each record as below. It then sets `exported` to
+`{"tracker": "spoolman", "id": "<new id>"}` and `archived` to true, and keeps the record.
+
+- A record with `exported` set is never exported again, so an interrupted export can be rerun.
+  Before it creates a spool, the owner looks the record's tags up in Spoolman and uses the spool
+  that already holds one of them.
+- Whoever writes a lane's record replaces a `spool` ref to an exported spool with its `exported`
+  ref, and sets `spool_id`.
 
 | Record | Spoolman |
 |---|---|
@@ -347,7 +354,84 @@ then rewrites every lane record whose `spool` names the exported spool to
 | `filament.orca_filament_id` | Filament extra `orca_filament_id`, JSON-encoded (section 6); never over a non-empty value |
 | `first_used`, `last_used`, `initial_weight`, `spool_weight`, `used_weight`, `location`, `lot_nr`, `comment`, `archived` | The new spool's fields of the same names |
 | `tags` | `POST /api/v1/spool/{id}/tag` per tag, `{uid, format}` (Spoolman 0.27.0 and later) |
-| `id`, `registered`, `last_lane`, `updated` | Not exported. Spoolman sets `registered` itself when it creates the spool |
+| `id`, `registered`, `last_lane`, `exported`, `updated` | Not exported. Spoolman sets `registered` itself when it creates the spool |
+
+#### 6.2 Local spool registry
+
+One registry per printer, in Moonraker's database, for printers without Spoolman.
+
+**Storage.** Namespace `local_spools`. Keys hold no `.`, which Moonraker reads as a nested path.
+
+| Key | Value |
+|---|---|
+| `meta` | `{"format": "1.0", "owner": string, "next_id": int, "revision": int}` |
+| `lanes` | Lane name to spool id, for each lane whose spool the owner was told: `{"lane1": "3"}` |
+| `spool_<id>` | One local spool record (section 6.1) |
+
+**Owner.** Exactly one program writes the namespace: the one `meta.owner` names.
+
+- A program becomes owner by itself only when there is no `meta` and no `spool_` key. Otherwise
+  it takes over only when the user says so, and then it changes `owner` and nothing else. Ids and
+  lane refs stay valid.
+- `format` is `<major>.<minor>`. A program that does not know the major neither writes nor
+  deducts. Keys it does not know, in a major it does know, are kept when it writes a record back.
+- The owner writes nothing until it has read the namespace. A failed read is not an empty
+  registry: starting over would hand out used ids.
+- Each write is one key, so a crash can land between two. The owner writes `meta` with the new
+  `next_id` before a new record, writes a changed record before `meta.revision`, and raises
+  `revision` by one when it starts.
+- Any client can write to the database. Readers and the owner check what they read: numbers
+  finite and not negative, `density` and `diameter` above 0, and strings of at most 256 bytes
+  (`comment` 1024) without control characters. A record that fails is skipped and left in place.
+
+**Spoolman.** When Moonraker has a `[spoolman]` section, the registry is read-only except for
+export, deducts nothing and answers no tag lookup. What counts is the section, not whether the
+server answers, so an outage never switches trackers. If the section goes away, the records that
+were not exported are in use again.
+
+**Tags.** A UID is in at most one record; linking it to another spool moves it. A lookup skips
+archived spools, and a new spool takes the UID from an archived one. So a sticker moved to a new
+spool does not bring the old one back. A 4-byte UID that starts with `08` is random on every
+read (ISO/IEC 14443-3) and is never stored.
+
+**A new spool** made from a tag takes the weight the tag states as `initial_weight` and
+`filament.weight`, and `used_weight` is 0. A tag that states both a full and a remaining weight
+gives `filament.weight` and `initial_weight` in turn. `density` comes from the material, 1.24
+when that is unknown; `diameter` defaults to 1.75. A tag that is already in a record changes
+nothing in it: what the user or deduction wrote wins over the tag.
+
+**Correcting the weight.** A client sends what is left, or what the spool weighs, and the owner
+does the arithmetic, so no client computes from a `used_weight` that is already out of date.
+
+- *Remaining* `r`: `used_weight` becomes the full weight minus `r`, where full is
+  `initial_weight`, else `filament.weight`. With no full weight, or with `r` above it,
+  `initial_weight` becomes `r` and `used_weight` 0.
+- *Gross* `g`: the same with `r = g - empty`, never below 0. Empty is the first that is set of
+  `spool_weight`, `filament.spool_weight` and `filament.vendor.empty_spool_weight`. With none
+  set, the call is refused: a guess would be saved as a measurement.
+
+Deduction goes on from the new value; filament counted before the correction but not yet written
+is dropped.
+
+**Deduction.** Only the owner deducts, always, whether or not a print runs.
+
+- It charges the spool in the feeding lane. A lane record with a `spool` key decides, null
+  included; for a lane without that key, `lanes` does. With no lane known or no local spool in
+  it, nothing is charged.
+- It charges the rise of the extruder position above its highest value since the spool began to
+  feed, as Moonraker's `[spoolman]` does, so a retraction and its return are not charged.
+  Grams are `mm * pi * (diameter / 2)^2 * density / 1000`.
+- It writes at most once a minute per spool, and also when the spool stops feeding, when a print
+  ends and at shutdown where it can. `used_weight` may pass the full weight. A spool at 0 is
+  never archived for it.
+
+**`lanes`.** A producer whose lane records cannot hold a `local` ref (AFC's, for one) leaves the
+owner no way to see which spool a lane holds, so the screen that links a lane also tells the
+owner. A spool is in at most one lane; linking it to a second moves it. The owner never clears a
+lane on its own.
+
+**Size.** At most 200 spools that are not archived; a new one is refused past that. At most 100
+archived ones, the longest unchanged pruned first. No usage history is kept.
 
 ### 7. Versioning
 
