@@ -301,9 +301,11 @@ tracker name is `local` whichever program owns it. The registry holds each spool
 spool record, so a consumer shows local and Spoolman spools with one view. The record takes the
 field names, units and nesting of Spoolman's spool object
 (`GET /api/v1/spool/{id}`, Spoolman 0.27), with three differences: `id` is a string,
-`filament.orca_filament_id` is a plain field instead of a JSON-encoded extra, and `last_lane`,
-`exported` and `updated` are added. The registry's owner is the only writer. Consumers change a
-record through the owner's own interface, never by writing its storage.
+`filament.orca_filament_id` and `filament.pressure_advance` are plain fields instead of
+JSON-encoded extras, and `filament.pressure_advance_nozzle_mm`,
+`filament.pressure_advance_nozzle_high_flow`, `last_lane`, `exported` and `updated` are added.
+The registry's owner is the only writer. Consumers change a record through the owner's own
+interface, never by writing its storage.
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
@@ -329,6 +331,9 @@ record through the owner's own interface, never by writing its storage.
 | `filament.multi_color_direction` | string or null | no | `coaxial` or `longitudinal`; set only with `multi_color_hexes` |
 | `filament.settings_extruder_temp`, `filament.settings_bed_temp` | int or null, °C | no | |
 | `filament.orca_filament_id` | string or null | no | Section 6's slicer id, as a plain string |
+| `filament.pressure_advance` | number or null, s | no | Klipper's linear pressure advance K for the product on this printer, 4 decimals; a value outside 0 to 2 is unset |
+| `filament.pressure_advance_nozzle_mm` | number or null, mm | no | Nozzle diameter the K was found with; null when unknown |
+| `filament.pressure_advance_nozzle_high_flow` | bool or null | no | Whether that nozzle was high-flow; null when unknown |
 | `filament.vendor` | object or null | no | null when the maker is unknown |
 | `filament.vendor.name` | string | with `vendor` | |
 | `filament.vendor.empty_spool_weight` | number or null, g | no | |
@@ -352,6 +357,7 @@ owner keeps in a record is vendor-prefixed (section 7).
 | `filament.vendor` | The vendor with that `name`, else a new one with `name`, `empty_spool_weight` |
 | `filament` | The filament of that vendor with the same `name`, `material` and `color_hex`, else a new one with every `filament.*` field above |
 | `filament.orca_filament_id` | Filament extra `orca_filament_id`, JSON-encoded (section 6); never over a non-empty value |
+| `filament.pressure_advance` | The filament extra where the owner keeps this printer's K for that nozzle, else filament extra `pressure_advance`; JSON-encoded, never over a non-empty value. A K differs between printers, and `pressure_advance` is one value for all of them |
 | `first_used`, `last_used`, `initial_weight`, `spool_weight`, `used_weight`, `location`, `lot_nr`, `comment`, `archived` | The new spool's fields of the same names |
 | `tags` | `POST /api/v1/spool/{id}/tag` per tag, `{uid, format}` (Spoolman 0.27.0 and later) |
 | `id`, `registered`, `last_lane`, `exported`, `updated` | Not exported. Spoolman sets `registered` itself when it creates the spool |

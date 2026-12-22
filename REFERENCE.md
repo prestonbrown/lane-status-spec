@@ -982,8 +982,10 @@ Group 2: proposed fields Orca doesn't read yet.
 | `remaining_weight_g` | number | g | SHOULD | Negative = unknown | no | H (AFC `weight`) |
 | `total_weight_g` | number | g | MAY | Full net weight | no | H |
 | `remain_percent` | int | % | MAY | 0-100, −1 unknown | no | — |
-| `pressure_advance` | number | s | MAY | Klipper `pressure_advance` for this spool on `extruder_index`'s nozzle | no | (fork: Spoolman `flow_k`) |
-| `pressure_advance_source` | string | | with PA | `"spoolman"`, `"calibration"`, `"tag"`, `"user"` | no | — |
+| `pressure_advance` | number\|null | s | MAY | Klipper's linear `pressure_advance` K for this spool on `extruder_index`'s nozzle, 4 decimals. Never a nonlinear model's value. A value outside 0 to 2 reads as unset | no | H (fork: Spoolman `flow_k`) |
+| `pressure_advance_source` | string\|null | | with PA | `"spoolman"`, `"calibration"` (a tuner or the printer measured it), `"tag"`, `"user"` | no | H |
+| `pressure_advance_nozzle_mm` | number\|null | mm | MAY with PA | Nozzle diameter the K was found with. A consumer SHOULD NOT apply the K on a nozzle of another size; null means unknown, and the K applies. One K per lane, not one per size | no | H |
+| `pressure_advance_nozzle_high_flow` | bool\|null | | MAY with PA | Whether that nozzle was high-flow. Same rule as the size: no K across a known mismatch, null means unknown | no | — |
 | `flow_ratio` | number | | MAY | Extrusion multiplier | no | — |
 | `nozzle_diameter_mm` | number | mm | MAY | Of the extruder in `extruder_index`. Saves a `configfile` read | no | — |
 | `spool_id` | int\|null | | SHOULD | Spoolman spool id | no | A H HH |
@@ -1520,8 +1522,9 @@ Spoolman ids and are null for a local spool.
 A screen that remembers spools without asking calls `create_spool` with `uid` before `assign` or
 `consumed` when `choices.create_spool` is true.
 
-**New endpoints.** `id` is a record's `id`. All but `spools` and `spool` fail, changing nothing,
-unless `registry` is `active`; `export_spoolman` needs `spoolman` instead.
+**New endpoints.** `id` is a record's `id`. All but `spools`, `spool` and
+`pressure_advance` fail, changing nothing, unless `registry` is `active`; `export_spoolman` needs
+`spoolman` instead.
 
 | Endpoint | Body | Effect |
 |---|---|---|
@@ -1531,6 +1534,7 @@ unless `registry` is `active`; `export_spoolman` needs `spoolman` instead.
 | `spool_lane` | `{"lane", "id"}`, `id` null for none | The lane holds that spool now. Sets `lanes` and `last_lane` |
 | `spool_archive` | `{"id", "archived": bool}` | Archiving also takes the spool out of `lanes` |
 | `spool_delete` | `{"id"}` | Removes the record and its `lanes` entry. Fails while the spool feeds |
+| `pressure_advance` | `{"head", "k", "nozzle_mm", "high_flow", "source"}`, optional `spool_ref` | Saves a K for the spool on that head: in the record of a local spool, in lanetag-klipper's field for that printer and nozzle for a Spoolman spool. Replies `{"spool_ref"}`, the spool it saved to. Fails, changing nothing, when `spool_ref` is not the head's spool. Until the owner tracks which local spool feeds a head, it takes a `local` ref while the head has no Spoolman spool. With no `spool_ref` and no spool on the head: without Spoolman it saves to the filament preset the head prints with and replies `{"spool_ref": null}`, and the client says the K was saved for the preset, not for a spool; with Spoolman it fails, and the client asks for a spool first. Also fails, changing nothing, on a head the printer lacks, a `k` of 0 or outside 0 to 2, an unknown `source`, a malformed `spool_ref`, or a `nozzle_mm` or `high_flow` that differs from the head's nozzle; either one left out means unknown and is accepted. Needs no registry. While `pa_override` is true a screen saves a K here and nowhere else |
 | `export_spoolman` | `{}`, optional `ids` | Starts the SPEC.md §6.1 export of every record that is not exported, or of `ids`. Progress in `registry_export` |
 
 A weight from the `scale` endpoint or the scale itself follows SPEC.md §6.2 "Correcting the
@@ -1553,7 +1557,10 @@ weight", as `gross_weight` does. Its replies name a local spool with tracker `lo
 `vectors/lanetag/<major>.x/` in this repository, one JSON file per case: for 1.x the
 `consumed` call, the screen lease rules (`lease-*`, lease expiry with `advance`), `lane_data` under a native or plugin
 lease, `pa_override` (`pa-override-*`), and `write` (`write-*`): a color that is not RRGGBB, `force`,
-and `slot` with and without readers in the slots. Each file holds:
+and `slot` with and without readers in the slots. For 1.1 also the registry (`registry-*`), the
+`pressure_advance` endpoint (`pa-endpoint-*`: the head's spool, a `spool_ref` no longer on the
+head, another nozzle size or type, a high-flow field, refused requests, a local spool, no Spoolman)
+and the K in the lane records lanetag-klipper writes (`pa-lane-*`). Each file holds:
 
 | Key | Meaning |
 |---|---|
@@ -1564,7 +1571,11 @@ and `slot` with and without readers in the slots. Each file holds:
 | `after` | Keys the status must hold once the calls are answered |
 | `lane_data_written` | Whether lanetag-klipper writes `lane_data` in the case |
 | `registry_before`, `registry_after` | Registry cases only (`registry-*`): the `local_spools` keys stored before the calls, and those that must hold after. A record in `registry_after` lists only the fields it must hold, and a key with the value null must be absent |
-| `scan` | Registry cases only: the pending scan, as `last` would show it |
+| `scan` | Registry and `pa-lane-*` cases: the pending scan, as `last` would show it (`pa-lane-*` give only its `spool_ref`) |
+| `heads` | Pressure advance cases (`pa-*` but `pa-override-*`): the printer's heads by number, each `{"nozzle_mm", "high_flow", "spool_ref"}` (the spool lanetag-klipper knows on it, or null), optionally `preset` (the OrcaSlicer filament preset it printed with last) and `lanes` (the lane records it feeds). `status.lanetag_klipper.pressure_advance` gives the printer's `key` and its `store`, `spoolman` or `moonraker` (no Spoolman) |
+| `spoolman_before`, `spoolman_after` | Pressure advance cases: Spoolman's spools by id, `{"filament": {"id", "extra"}}`, before the calls, and the extras that must hold after. An extra with the value null must be absent |
+| `pa_db_after` | `pa-endpoint-*` without Spoolman: what lanetag-klipper's own store (Moonraker namespace `lanetag_pa`) must hold after, `{"filaments": {preset: {nozzle: {"value", "source"}}}}`; nozzle `04`, `06_hf` |
+| `lane_data_after` | `pa-lane-*`: keys the lane records must hold after, by record key. Null means null or absent: both read as unset |
 
 A replayer skips a case whose minor is above the contract it implements.
 
@@ -1576,4 +1587,4 @@ same files.
 | Contract | Change |
 |---|---|
 | 1.0 | Proposed: `contract` (also in `lane_tags lanetag_klipper`), `choices.slots[].lane`, `info.slots[].lane`, `pa_override`; endpoints `consumed`, `rescan`, `prompt`, `create_spool`, `write` (with `force` and `slot`), `write_cancel`; `slot_write`, `write.force`, `write.slot`; per-client leases |
-| 1.1 | Proposed: the local spool registry (§1.5): `registry`, `registry_revision`, `registry_export`, `last.spool_ref`, `spool_ref` in replies; `local` refs in `consumed`; endpoints `spools`, `spool`, `spool_set`, `spool_lane`, `spool_archive`, `spool_delete`, `export_spoolman`; `scale` in the status and the `scale` endpoint; the `ports` endpoint |
+| 1.1 | Proposed: the local spool registry (§1.5): `registry`, `registry_revision`, `registry_export`, `last.spool_ref`, `spool_ref` in replies; `local` refs in `consumed`; endpoints `spools`, `spool`, `spool_set`, `spool_lane`, `spool_archive`, `spool_delete`, `pressure_advance`, `export_spoolman`; `scale` in the status and the `scale` endpoint; the `ports` endpoint |
