@@ -71,6 +71,7 @@ Every producer MUST publish a Klipper object named `lane_status`:
 | `compat_profiles` | list | Extra surfaces published: `afc`, `slicer` |
 | `units`, `lanes` | lists | Names; lanes in display order |
 | `current_lane` | string or null | Lane feeding the active extruder |
+| `switches_active_spool` | bool | Whether switching Moonraker's active spool as the feeding lane changes is this producer's job on the machine (section 6.3) |
 | `state` | string | `Idle`, `Loading`, `Unloading`, `Ejecting`, `Error`, ... (AFC's words, capitalized; the full list is REFERENCE.md Part A §4.1). A tool changer SHOULD use `ToolSwap` for a whole change, or `ToolDock` and `ToolPickup` for its halves, and SHOULD NOT report a change as `Loading` or `Unloading` |
 | `error` | object | `{active, message, type}` |
 
@@ -150,6 +151,7 @@ settling a pending tag. Its keys, every one present from the first status (secti
 | `tags` | object | The same object as `lane_status.tags` above, read the same way |
 | `assign` | string | The command that ties the pending tag to a lane; it takes `LANE=` with the producer's lane name |
 | `cancel` | string | The command that dismisses the pending tag |
+| `switches_active_spool` | bool | Whether switching Moonraker's active spool as the feeding lane changes is this reader module's job on the machine (section 6.3) |
 
 A reader entry in `tags.readers`, here or in `lane_status`, MAY add `port`: where the reader is
 attached (a serial or USB path), or `null`. For example, a single shared reader with a tag
@@ -437,6 +439,39 @@ lane on its own.
 
 **Size.** At most 200 spools that are not archived; a new one is refused past that. At most 100
 archived ones, the longest unchanged pruned first. No usage history is kept.
+
+#### 6.3 The active spool
+
+Moonraker's `[spoolman]` charges filament to one active spool per machine. On a machine with
+several lanes or tools, something has to switch that spool each time the feeding lane changes,
+or a multicolor print is charged to one spool. Today AFC, Z-Mod's `zmod_afc`, the U1 extended
+firmware's SpoolLink and screens such as HelixScreen each do it, and nothing tells one of them
+that another already does (REFERENCE.md Part C, "Who links lanes to a tracker today").
+
+- **One switcher per machine.** At most one component switches the active spool as the feed
+  changes.
+- **The switcher says so.** `switches_active_spool: true` means switching is that
+  component's job on this machine. Only two objects carry the key, the ones a consumer can
+  find: the producer's `lane_status` and a tag reader's `lane_tags <name>`. It stays `true`
+  while no lane is linked to a spool, so an unlink mid-print doesn't hand switching back to a
+  screen. Like every key, it is present from the first status (section 2.2).
+- **Others stand down.** While either object reports `switches_active_spool: true`, a
+  consumer (a screen, a web interface, a Moonraker plugin) MUST NOT set the active spool. With
+  no object reporting `true`, a consumer MAY switch it itself.
+- **Edits go to whatever keeps the links.** A consumer that changes a lane's spool sends the
+  change to the component that keeps the lane-to-spool links (`SET_SPOOL_ID LANE= SPOOL_ID=`,
+  section 3), not to Moonraker. The switcher applies it at once when that lane is feeding.
+- **How a switcher switches.** At each change of `current_lane`, tool changes included, it
+  makes the new lane's spool the active one: the record's `spool_id`, or `spool.id` when
+  `spool.tracker` is `spoolman`. When nothing feeds, or the feeding lane has no Spoolman spool,
+  it clears the active spool. It calls Moonraker's remote method `spoolman_set_active_spool`
+  (`spool_id` null clears), which Moonraker offers only with a `[spoolman]` section; without
+  one the call fails and the switcher MUST NOT stop a print over it.
+- **Local spools.** A printer without Spoolman has no active spool. Usage of local spools is
+  the registry owner's deduction (section 6.2), not a switcher's.
+
+A switcher that predates this section (SpoolLink's `spoollink`) MAY be treated by a consumer
+as reporting `true`; it keeps its own links, so a consumer leaves its edits to it.
 
 ### 7. Versioning
 
